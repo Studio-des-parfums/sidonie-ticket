@@ -2,7 +2,7 @@ export const LABEL_WIDTH_MM = 30;
 export const LABEL_HEIGHT_MM = 40;
 
 const PIXELS_PER_BYTE = 8;
-const ARTWORK_URL = "/label-artwork.svg";
+const ARTWORK_URL = "/label-artwork.jpeg";
 const FONT_FAMILY = '"Bodoni MT", Didot, "Times New Roman", serif';
 
 let artworkPromise;
