@@ -1,6 +1,8 @@
 import "dotenv/config";
 import express from "express";
 import cors from "cors";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
 import { demoCustomers } from "./demoData.js";
 import { fetchWooCommerceCustomers } from "./woocommerce.js";
 
@@ -55,6 +57,11 @@ app.get("/api/customers", async (req, res) => {
     });
   }
 });
+
+// Serve the built React app (same origin as the API).
+const clientDist = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../../client/dist");
+app.use(express.static(clientDist));
+app.get(/^(?!\/api).*/, (_req, res) => res.sendFile(path.join(clientDist, "index.html")));
 
 const port = Number(process.env.PORT || 4000);
 app.listen(port, () => console.log(`API running on http://localhost:${port}`));
