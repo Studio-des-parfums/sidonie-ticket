@@ -1,253 +1,510 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
-  Search, Users, Printer, RefreshCw, FlaskConical, Mail, Phone,
-  MapPin, Package, SlidersHorizontal, CheckCircle2, AlertCircle,
-  Menu, X, Sparkles
+  AlertCircle, ArrowLeft, ChevronRight, Clock3, FlaskConical,
+  History, Package, Printer, RefreshCw,
+  Search, ShoppingBag
 } from "lucide-react";
+import { assertLabelData, renderLabelCanvas } from "./printer/labelRenderer.js";
+import {
+  getBluetoothSupportMessage,
+  getPrinterErrorMessage,
+  NiimbotPrinter
+} from "./printer/niimbotPrinter.js";
 
-const initialLabel = {
-  brand: "MAISON PARFUM",
-  customer: "Camille Martin",
-  perfume: "Vanille Noire",
-  size: "50 ml",
-  reference: "CMD-1001",
-  footer: "EAU DE PARFUM"
-};
+const HISTORY_KEY = "label-manager-print-history";
+const USER_KEY = "label-manager-user";
+const CREATION_NAME_KEY = "Nom de création :";
+const CREATION_NUMBER_KEY = "Numéro de création :";
 
-function initials(customer) {
-  return `${customer.firstName?.[0] || ""}${customer.lastName?.[0] || ""}`.toUpperCase() || "CL";
+function readHistory() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+    return Array.isArray(saved) ? saved : [];
+  } catch {
+    return [];
+  }
+}
+
+function getCreationValue(item, expectedKey) {
+  const creation = item.meta_data?.find(({ key }) => key === expectedKey);
+  const value = creation?.display_value || creation?.value;
+  if (Array.isArray(value)) return value.join(", ").trim();
+  return typeof value === "string" || typeof value === "number" ? String(value).trim() : "";
+}
+
+function getRecommendedItems(order) {
+  return order.line_items || [];
+}
+
+function formatDate(date) {
+  return new Intl.DateTimeFormat("fr-FR", {
+    day: "2-digit", month: "long", year: "numeric"
+  }).format(date);
+}
+
+function formatDateTime(value) {
+  return new Intl.DateTimeFormat("fr-FR", {
+    dateStyle: "short", timeStyle: "short"
+  }).format(new Date(value));
 }
 
 export default function App() {
-  const [customers, setCustomers] = useState([]);
-  const [selected, setSelected] = useState(null);
-  const [query, setQuery] = useState("");
+  const [page, setPage] = useState("home");
+  const [orders, setOrders] = useState([]);
   const [mode, setMode] = useState("demo");
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [label, setLabel] = useState(initialLabel);
-  const [width, setWidth] = useState(50);
-  const [height, setHeight] = useState(30);
-  const [showSettings, setShowSettings] = useState(false);
-  const [mobileListOpen, setMobileListOpen] = useState(false);
+  const [selectedOrder, setSelectedOrder] = useState(null);
+  const [selectedItem, setSelectedItem] = useState(null);
+  const [perfume, setPerfume] = useState("");
+  const [creationName, setCreationName] = useState("");
+  const [creationNumber, setCreationNumber] = useState("");
+  const [quantity, setQuantity] = useState(1);
+  const [history, setHistory] = useState(readHistory);
+  const [historyQuery, setHistoryQuery] = useState("");
+  const [user, setUser] = useState(() => localStorage.getItem(USER_KEY) || "");
+  const [currentDate, setCurrentDate] = useState(() => formatDate(new Date()));
+  const [previewUrl, setPreviewUrl] = useState("");
+  const [previewError, setPreviewError] = useState("");
+  const [printerConnected, setPrinterConnected] = useState(false);
+  const [printerName, setPrinterName] = useState("");
+  const [printerModelName, setPrinterModelName] = useState("");
+  const [printerDpi, setPrinterDpi] = useState(300);
+  const [printerBusy, setPrinterBusy] = useState(false);
+  const [printing, setPrinting] = useState(false);
+  const [printerError, setPrinterError] = useState("");
+  const [printError, setPrintError] = useState("");
+  const [printMessage, setPrintMessage] = useState("");
+  const printerRef = useRef(null);
+  const orderFetchInFlight = useRef(false);
+  const bluetoothSupportMessage = getBluetoothSupportMessage();
 
-  async function loadCustomers(search = query) {
+  async function loadOrders() {
+    if (orderFetchInFlight.current) return;
+    orderFetchInFlight.current = true;
     setLoading(true);
     setError("");
     try {
-      const params = new URLSearchParams();
-      if (search) params.set("q", search);
-      const response = await fetch(`/api/customers?${params.toString()}`);
-      if (!response.ok) throw new Error("Le serveur n'a pas pu récupérer les clients.");
-      const data = await response.json();
-      setCustomers(data.customers || []);
-      setMode(data.mode || "demo");
-      if (selected) {
-        const updated = data.customers?.find(c => c.id === selected.id);
-        if (updated) setSelected(updated);
+      const response = await fetch("/api/orders");
+      let data;
+      try {
+        data = await response.json();
+      } catch {
+        throw new Error(`L’API des commandes a renvoyé une réponse invalide (HTTP ${response.status}).`);
       }
-    } catch (err) {
-      setError(err.message || "Une erreur est survenue.");
-      setCustomers([]);
+      if (!data || typeof data !== "object") {
+        throw new Error("L’API des commandes a renvoyé une réponse invalide.");
+      }
+
+      if (!response.ok) {
+        if (data.stale === true && Array.isArray(data.orders)) {
+          setOrders(data.orders);
+          setMode(data.mode || "woocommerce");
+        }
+        const detail = data.detail || data.error || `Erreur HTTP ${response.status}`;
+        if (/503/i.test(detail) && /maintenance/i.test(detail)) {
+          throw new Error("WooCommerce est en maintenance (HTTP 503).");
+        }
+        throw new Error(`Échec de récupération WooCommerce : ${detail}`);
+      }
+      if (!Array.isArray(data.orders)) {
+        throw new Error("L’API des commandes a renvoyé une liste invalide.");
+      }
+
+      setOrders(data.orders);
+      setMode(data.mode || "demo");
+    } catch (loadError) {
+      setError(
+        loadError instanceof TypeError && loadError.message === "Failed to fetch"
+          ? "Le serveur des commandes est injoignable. Les commandes déjà affichées sont conservées."
+          : loadError.message || "Une erreur est survenue pendant la récupération des commandes."
+      );
     } finally {
+      orderFetchInFlight.current = false;
       setLoading(false);
     }
   }
 
-  useEffect(() => { loadCustomers(""); }, []);
+  useEffect(() => {
+    loadOrders();
+    const updateDate = () => setCurrentDate(formatDate(new Date()));
+    const refreshVisibleOrders = () => {
+      if (document.visibilityState === "visible") void loadOrders();
+    };
+    const handleVisibilityChange = () => {
+      updateDate();
+      refreshVisibleOrders();
+    };
+    const timer = window.setInterval(updateDate, 60_000);
+    const ordersTimer = window.setInterval(refreshVisibleOrders, 60_000);
+    document.addEventListener("visibilitychange", handleVisibilityChange);
+    return () => {
+      window.clearInterval(timer);
+      window.clearInterval(ordersTimer);
+      document.removeEventListener("visibilitychange", handleVisibilityChange);
+    };
+  }, []);
 
   useEffect(() => {
-    if (!selected) return;
-    setLabel(current => ({
-      ...current,
-      customer: `${selected.firstName || ""} ${selected.lastName || ""}`.trim(),
-      reference: selected.orderNumber || selected.id,
-      perfume: selected.perfume || current.perfume
-    }));
-  }, [selected]);
+    const printer = new NiimbotPrinter(() => {
+      setPrinterConnected(false);
+      setPrinterName("");
+      setPrinterModelName("");
+      setPrinterDpi(300);
+      setPrinterError("La connexion Bluetooth a été interrompue. Reconnectez l’imprimante.");
+    });
+    printerRef.current = printer;
+    return () => {
+      printer.disconnect().catch(disconnectError => {
+        console.error("La déconnexion de l’imprimante a échoué.", disconnectError);
+      });
+      printerRef.current = null;
+    };
+  }, []);
 
-  const resultLabel = useMemo(() => `${customers.length} résultat${customers.length > 1 ? "s" : ""}`, [customers]);
+  useEffect(() => {
+    if (!selectedItem) {
+      setPreviewUrl("");
+      setPreviewError("");
+      return undefined;
+    }
 
-  function chooseCustomer(customer) {
-    setSelected(customer);
-    setMobileListOpen(false);
+    let cancelled = false;
+    setPreviewUrl("");
+    setPreviewError("");
+    renderLabelCanvas({ creationName, creationNumber, currentDate, dpi: printerDpi })
+      .then(canvas => {
+        if (!cancelled) setPreviewUrl(canvas.toDataURL("image/png"));
+      })
+      .catch(renderError => {
+        if (!cancelled) setPreviewError(getPrinterErrorMessage(renderError));
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedItem, creationName, creationNumber, currentDate, printerDpi]);
+
+  const recommendedOrders = useMemo(
+    () => orders.filter(order =>
+      order.status === "processing" && getRecommendedItems(order).length > 0
+    ),
+    [orders]
+  );
+  const filteredHistory = useMemo(() => {
+    const query = historyQuery.trim().toLowerCase();
+    return history.filter(entry =>
+      !query || [entry.orderNumber, entry.productName, entry.creationName, entry.creationNumber, entry.user]
+        .join(" ").toLowerCase().includes(query)
+    );
+  }, [history, historyQuery]);
+
+  function openOrders() {
+    setPage("recommended");
+    setSelectedOrder(null);
+    setSelectedItem(null);
   }
 
-  function updateLabel(key, value) {
-    setLabel(current => ({ ...current, [key]: value }));
+  function selectOrder(order) {
+    setSelectedOrder(order);
+    const items = getRecommendedItems(order);
+    if (items.length === 1) {
+      selectItem(items[0]);
+      return;
+    }
+    setSelectedItem(null);
+    setPerfume("");
+    setCreationName("");
+    setCreationNumber("");
+    setQuantity(1);
   }
 
-  function printLabel() {
-    if (!selected) return;
-    window.print();
+  function selectItem(item) {
+    setSelectedItem(item);
+    setPerfume(item.name || "");
+    setCreationName(getCreationValue(item, CREATION_NAME_KEY));
+    setCreationNumber(getCreationValue(item, CREATION_NUMBER_KEY));
+    setQuantity(Math.max(1, Number(item.quantity) || 1));
   }
+
+  function updateUser(value) {
+    setUser(value);
+    localStorage.setItem(USER_KEY, value);
+  }
+
+  async function connectPrinter() {
+    setPrinterBusy(true);
+    setPrinterError("");
+    setPrintError("");
+    setPrintMessage("");
+    try {
+      const printer = printerRef.current;
+      if (!printer) throw new Error("Le service Bluetooth n’est pas prêt.");
+      const connectedName = await printer.connect();
+      setPrinterName(connectedName);
+      setPrinterModelName(printer.getModelName());
+      setPrinterDpi(printer.getDpi() || 300);
+      setPrinterConnected(true);
+    } catch (connectError) {
+      setPrinterConnected(false);
+      setPrinterName("");
+      setPrinterModelName("");
+      setPrinterDpi(300);
+      setPrinterError(getPrinterErrorMessage(connectError));
+    } finally {
+      setPrinterBusy(false);
+    }
+  }
+
+  async function disconnectPrinter() {
+    setPrinterBusy(true);
+    setPrinterError("");
+    setPrintError("");
+    setPrintMessage("");
+    try {
+      await printerRef.current?.disconnect();
+      setPrinterConnected(false);
+      setPrinterName("");
+      setPrinterModelName("");
+      setPrinterDpi(300);
+    } catch (disconnectError) {
+      const stillConnected = printerRef.current?.isConnected() ?? false;
+      setPrinterConnected(stillConnected);
+      if (!stillConnected) {
+        setPrinterName("");
+        setPrinterModelName("");
+        setPrinterDpi(300);
+      }
+      setPrinterError(getPrinterErrorMessage(disconnectError));
+    } finally {
+      setPrinterBusy(false);
+    }
+  }
+
+  async function printLabel() {
+    setPrintError("");
+    setPrintMessage("");
+    if (!selectedOrder || !selectedItem) {
+      setPrintError("Sélectionnez une commande et un parfum avant d’imprimer.");
+      return;
+    }
+    const printer = printerRef.current;
+    if (!printer?.isConnected()) {
+      setPrintError("Connectez l’imprimante Bluetooth avant d’imprimer.");
+      return;
+    }
+    try {
+      assertLabelData({ creationName, creationNumber });
+      if (!perfume.trim()) throw new Error("Le nom du parfum est absent.");
+      if (!user.trim()) throw new Error("Indiquez votre nom pour l’historique.");
+    } catch (validationError) {
+      setPrintError(getPrinterErrorMessage(validationError));
+      return;
+    }
+
+    setPrinting(true);
+    try {
+      const canvas = await renderLabelCanvas({ creationName, creationNumber, currentDate, dpi: printerDpi });
+      await printer.printCanvas(canvas, quantity);
+    } catch (printingError) {
+      setPrintError(
+        `${getPrinterErrorMessage(printingError)} Vérifiez l’étiquette avant de réessayer si l’imprimante a commencé à imprimer.`
+      );
+      setPrinting(false);
+      return;
+    }
+    setPrinting(false);
+
+    const entry = {
+      id: `${Date.now()}-${Math.random().toString(36).slice(2)}`,
+      orderNumber: String(selectedOrder.number || selectedOrder.id),
+      productName: perfume.trim(),
+      creationName: creationName.trim(),
+      creationNumber: creationNumber.trim(),
+      quantity,
+      printedAt: new Date().toISOString(),
+      user: user.trim()
+    };
+    const nextHistory = [entry, ...history];
+    try {
+      localStorage.setItem(HISTORY_KEY, JSON.stringify(nextHistory));
+      setHistory(nextHistory);
+    } catch (historyError) {
+      console.error("L’impression est terminée mais l’historique local n’a pas pu être enregistré.", historyError);
+      setPrintError("L’imprimante a confirmé l’impression, mais l’historique local n’a pas pu être enregistré.");
+      return;
+    }
+    setPrintMessage("Impression confirmée par l’imprimante.");
+  }
+
+  const canPrint = Boolean(
+    selectedItem && perfume.trim() && creationName.trim() && creationNumber.trim() && user.trim()
+  );
 
   return (
     <div className="app-shell">
       <header className="topbar">
-        <div className="brand-lockup">
-          <div className="brand-icon"><FlaskConical size={21} /></div>
-          <div>
-            <div className="brand-name">LABEL STUDIO</div>
-            <div className="brand-subtitle">PERFUME WORKSPACE</div>
-          </div>
-        </div>
+        <button className="brand-lockup" onClick={() => setPage("home")} aria-label="Accueil">
+          <span className="brand-icon"><FlaskConical size={20} /></span>
+          <span><strong>STUDIO DES PARFUMS</strong><small>PRÉPARATION DES ÉTIQUETTES</small></span>
+        </button>
         <div className="topbar-right">
           <span className={`connection-pill ${mode === "woocommerce" ? "connected" : ""}`}>
             <span className="status-dot" />
-            {mode === "woocommerce" ? "WooCommerce connecté" : "Mode démonstration"}
+            {mode === "woocommerce" ? "WooCommerce connecté" : "Données de démonstration"}
           </span>
-          <button className="icon-button mobile-menu" onClick={() => setMobileListOpen(v => !v)} aria-label="Ouvrir la liste">
-            {mobileListOpen ? <X size={19} /> : <Menu size={19} />}
+          <button className="nav-history" onClick={() => setPage("history")}>
+            <History size={16} /><span>Historique</span>
           </button>
         </div>
       </header>
 
       <main className="main-content">
-        <section className="page-heading">
-          <div>
-            <div className="eyebrow"><Sparkles size={14} /> ESPACE DE PERSONNALISATION</div>
-            <h1>Étiquettes parfum</h1>
-            <p>Recherchez un client, personnalisez son étiquette et imprimez-la.</p>
-          </div>
-          <button className="secondary-button" onClick={() => setShowSettings(v => !v)}>
-            <SlidersHorizontal size={16} /> Paramètres d'étiquette
-          </button>
-        </section>
-
-        {showSettings && (
-          <section className="settings-panel">
-            <div className="settings-title">Format d'impression</div>
-            <div className="dimension-controls">
-              <label>Largeur (mm)<input type="number" min="10" max="200" value={width} onChange={e => setWidth(Math.max(10, Number(e.target.value)))} /></label>
-              <label>Hauteur (mm)<input type="number" min="10" max="200" value={height} onChange={e => setHeight(Math.max(10, Number(e.target.value)))} /></label>
+        {page === "home" ? (
+          <>
+            <section className="page-heading">
+              <div><div className="eyebrow">ESPACE DE TRAVAIL</div><h1>Préparation des étiquettes</h1>
+                <p>Retrouvez les commandes en cours et préparez les étiquettes de parfum. Mise à jour automatique toutes les minutes.</p></div>
+            </section>
+            <div className="home-cards">
+              <button className="home-card" onClick={openOrders}>
+                <span className="home-card-icon"><FlaskConical size={23} /></span>
+                <span className="card-kicker">ÉTIQUETTES PARFUM</span><strong>Recommandés</strong>
+                <span className="card-description">Préparer les parfums commandés et leurs étiquettes.</span>
+                <span className="card-bottom"><span>{recommendedOrders.length} commande{recommendedOrders.length > 1 ? "s" : ""}</span><ChevronRight size={18} /></span>
+              </button>
+              <button className="home-card" disabled aria-label="Coffrets, bientôt disponible">
+                <span className="home-card-icon"><Package size={23} /></span>
+                <span className="card-kicker">ÉTIQUETTES COFFRET</span><strong>Coffrets</strong>
+                <span className="card-description">La préparation des coffrets sera disponible prochainement.</span>
+                <span className="card-bottom"><span>Bientôt disponible</span></span>
+              </button>
             </div>
-            <p>Le format choisi sera appliqué à l'impression. Utilisez une échelle de 100 % dans la boîte de dialogue d'impression.</p>
+            <div className="home-history">
+              <button className="history-card" onClick={() => setPage("history")}>
+                <History size={19} /><span><strong>Historique des impressions</strong><small>{history.length} impression{history.length > 1 ? "s" : ""} enregistrée{history.length > 1 ? "s" : ""} sur cet appareil</small></span><ChevronRight size={18} />
+              </button>
+            </div>
+            {error && <div className="notice error-notice"><AlertCircle size={17} />{error}{orders.length > 0 ? " Les commandes déjà récupérées restent visibles." : ""}</div>}
+          </>
+        ) : page === "history" ? (
+          <section className="history-page">
+            <button className="back-button" onClick={() => setPage("home")}><ArrowLeft size={16} /> Accueil</button>
+            <div className="page-heading">
+              <div><div className="eyebrow">TRAÇABILITÉ</div><h1>Historique des impressions</h1>
+                <p>Impressions lancées depuis cet appareil.</p></div>
+            </div>
+            <label className="history-search"><Search size={17} /><input value={historyQuery} onChange={event => setHistoryQuery(event.target.value)} placeholder="Filtrer par commande, parfum ou utilisateur" /></label>
+            {filteredHistory.length ? <div className="history-list">
+              {filteredHistory.map(entry => <article className="history-row" key={entry.id}>
+                <span className="history-icon"><Printer size={17} /></span>
+                <div className="history-main"><strong>{entry.productName}</strong><span>Commande #{entry.orderNumber} · {entry.creationName ? `Nom de création : ${entry.creationName} · ` : ""}Numéro : ${entry.creationNumber}</span></div>
+                <span className="history-quantity">× {entry.quantity}</span>
+                <span className="history-meta"><span>{entry.user}</span><small><Clock3 size={13} />{formatDateTime(entry.printedAt)}</small></span>
+              </article>)}
+            </div> : <div className="empty-panel"><History size={24} /><strong>Aucune impression trouvée</strong><span>Les impressions enregistrées apparaîtront ici.</span></div>}
+          </section>
+        ) : (
+          <section className="orders-page">
+            <button className="back-button" onClick={() => setPage("home")}><ArrowLeft size={16} /> Accueil</button>
+            <div className="page-heading">
+              <div><div className="eyebrow">COMMANDES EN COURS</div><h1>Recommandés</h1>
+                <p>Cliquez sur une commande. S’il y a plusieurs parfums, choisissez celui à préparer. Mise à jour automatique toutes les minutes.</p></div>
+            </div>
+            <div className="order-workspace">
+              <section className="orders-panel">
+                <div className="panel-title"><span><ShoppingBag size={17} /> Commandes</span><span className="order-count">{recommendedOrders.length}</span></div>
+                {loading && !orders.length ? <div className="empty-panel"><RefreshCw className="spin" size={20} />Chargement des commandes…</div>
+                  : error && !recommendedOrders.length ? <div className="empty-panel error-notice"><AlertCircle size={17} />{error}</div>
+                    : <>
+                      {error && <div className="notice error-notice order-refresh-warning"><AlertCircle size={16} />{error} Les commandes déjà récupérées sont conservées ; nouvelle tentative automatique dans une minute.</div>}
+                      {recommendedOrders.length ? recommendedOrders.map(order => (
+                        <button key={order.id} className={`order-card ${selectedOrder?.id === order.id ? "active" : ""}`} onClick={() => selectOrder(order)}>
+                          <span className="order-card-top"><strong>Commande #{order.number || order.id}</strong><ChevronRight size={16} /></span>
+                          <span className="order-card-meta">{getRecommendedItems(order).length} article{getRecommendedItems(order).length === 1 ? "" : "s"} · En cours</span>
+                        </button>
+                      )) : <div className="empty-panel"><Package size={23} /><strong>Aucune commande</strong><span>Aucune commande correspondante au statut « En cours ».</span></div>}
+                    </>}
+                <span className="panel-footnote">{mode === "demo" ? "Exemples de démonstration — configurez WooCommerce pour charger les commandes réelles." : "Les commandes sont consultées en lecture seule."}</span>
+              </section>
+
+              <section className="prepare-panel">
+                {!selectedOrder ? <div className="empty-panel prepare-empty"><ShoppingBag size={27} /><strong>Sélectionnez une commande</strong><span>Son étiquette s’ouvrira directement si elle contient un seul parfum.</span></div> : (
+                  <>
+                    <div className="selected-order-heading"><div><div className="panel-kicker">COMMANDE SÉLECTIONNÉE</div><h2>#{selectedOrder.number || selectedOrder.id}</h2></div>
+                      <span className="processing-tag"><span className="status-dot" /> En cours</span></div>
+                    <div className="product-list">
+                      {getRecommendedItems(selectedOrder).map(item => (
+                        <button key={item.id} className={`product-row ${selectedItem?.id === item.id ? "active" : ""}`} onClick={() => selectItem(item)}>
+                          <span className="product-icon"><FlaskConical size={17} /></span>
+                          <span className="product-main"><strong>{item.name}</strong><small>Quantité commandée : {item.quantity}</small></span>
+                          <ChevronRight size={16} />
+                        </button>
+                      ))}
+                      {!getRecommendedItems(selectedOrder).length &&
+                        <div className="empty-panel">Aucun article dans cet espace pour cette commande.</div>}
+                    </div>
+
+                    {selectedItem && (
+                      <div className="label-editor">
+                        <div className="section-title"><span><FlaskConical size={17} /> Étiquette du flacon</span><span className="format-tag">30 × 40 mm</span></div>
+                        <div className="editor-grid">
+                          <label>Nom du parfum <span className="required">*</span><input value={perfume} onChange={event => setPerfume(event.target.value)} /></label>
+                          <label>Nom de création <span className="required">*</span><input value={creationName} onChange={event => setCreationName(event.target.value)} placeholder="Absent des métadonnées WooCommerce" /></label>
+                          <label>Numéro de création <span className="required">*</span><input value={creationNumber} onChange={event => setCreationNumber(event.target.value)} placeholder="Absent des métadonnées WooCommerce" /></label>
+                          <label>Quantité d’étiquettes<input type="number" min="1" max="99" value={quantity} onChange={event => setQuantity(Math.min(99, Math.max(1, Number(event.target.value) || 1)))} /></label>
+                          <label>Date de création (aujourd’hui)<input value={currentDate} readOnly /></label>
+                        </div>
+                        <div className="preview-heading"><span>Aperçu avant impression</span><span>Graphisme original · 30 × 40 mm</span></div>
+                        <div className="label-preview-stage">
+                          {previewError ? <div className="notice error-notice"><AlertCircle size={16} />{previewError}</div>
+                            : previewUrl ? <img className="label-preview-image" src={previewUrl} alt="Aperçu de l’étiquette 30 × 40 mm" />
+                              : <span>Chargement de l’aperçu…</span>}
+                        </div>
+                        <div className="printer-panel">
+                          <div className={`printer-state ${printerConnected ? "connected" : ""}`}>
+                            <span className="status-dot" />
+                            <span>
+                              <strong>{printerConnected ? printerName || "Nom Bluetooth non communiqué" : "Imprimante Bluetooth"}</strong>
+                              <small>{printerConnected ? `Connectée · ${printerModelName || "modèle reconnu"}` : "Non connectée"}</small>
+                            </span>
+                          </div>
+                          <button
+                            className="secondary-button"
+                            onClick={printerConnected ? disconnectPrinter : connectPrinter}
+                            disabled={printerBusy || (!printerConnected && Boolean(bluetoothSupportMessage))}
+                          >
+                            <Printer size={16} />
+                            {printerBusy ? "Connexion…" : printerConnected ? "Déconnecter l’imprimante" : "Connecter l’imprimante"}
+                          </button>
+                        </div>
+                        {bluetoothSupportMessage && <p className="printer-note">{bluetoothSupportMessage}</p>}
+                        {printerError && <p className="print-blocker error-notice"><AlertCircle size={15} />{printerError}</p>}
+                        <div className="editor-bottom">
+                          <label className="user-field">Utilisateur pour l’historique<input value={user} onChange={event => updateUser(event.target.value)} placeholder="Votre nom" /></label>
+                          <button className="primary-button" disabled={!canPrint || printing} onClick={printLabel}>
+                            {printing ? <RefreshCw size={17} className="spin" /> : <Printer size={17} />}
+                            {printing ? "Impression en cours…" : `Imprimer · ${quantity}`}
+                          </button>
+                        </div>
+                        {printError && <p className="print-blocker error-notice"><AlertCircle size={15} />{printError}</p>}
+                        {printMessage && <p className="print-blocker success-notice"><Printer size={15} />{printMessage}</p>}
+                        {!canPrint && <p className="print-blocker"><AlertCircle size={15} />
+                          {!creationName.trim() ? "Renseignez le nom de création. " : ""}
+                          {!creationNumber.trim() ? "Renseignez le numéro de création. " : ""}
+                          {!perfume.trim() ? "Renseignez le nom du parfum. " : ""}
+                          {!user.trim() ? "Indiquez votre nom pour l’historique." : ""}
+                        </p>}
+                      </div>
+                    )}
+                  </>
+                )}
+              </section>
+            </div>
           </section>
         )}
-
-        <div className={`workspace ${mobileListOpen ? "show-mobile-list" : ""}`}>
-          <aside className="customer-panel">
-            <div className="panel-heading">
-              <div>
-                <div className="panel-kicker">BASE CLIENTS</div>
-                <h2>Clients</h2>
-              </div>
-              <div className="count-badge"><Users size={14} /> {customers.length}</div>
-            </div>
-
-            <form className="search-box" onSubmit={e => { e.preventDefault(); loadCustomers(query); }}>
-              <Search size={17} />
-              <input value={query} onChange={e => { setQuery(e.target.value); }} placeholder="Nom, e-mail, téléphone..." />
-              {query && <button type="button" className="clear-search" onClick={() => { setQuery(""); loadCustomers(""); }} aria-label="Effacer"><X size={15}/></button>}
-              <button type="submit" className="search-submit" aria-label="Rechercher"><Search size={16}/></button>
-            </form>
-
-            <div className="list-meta">
-              <span>{resultLabel}</span>
-              <button onClick={() => loadCustomers(query)} title="Actualiser"><RefreshCw size={14}/></button>
-            </div>
-
-            <div className="customer-list">
-              {loading && <div className="empty-state"><RefreshCw className="spin" size={20}/>Chargement des clients...</div>}
-              {!loading && error && <div className="error-state"><AlertCircle size={18}/>{error}</div>}
-              {!loading && !error && customers.map(customer => (
-                <button key={customer.id} className={`customer-row ${selected?.id === customer.id ? "active" : ""}`} onClick={() => chooseCustomer(customer)}>
-                  <span className="avatar">{initials(customer)}</span>
-                  <span className="customer-main">
-                    <strong>{customer.firstName} {customer.lastName}</strong>
-                    <small>{customer.email || customer.phone || "Coordonnées non renseignées"}</small>
-                  </span>
-                  <span className="row-chevron">›</span>
-                </button>
-              ))}
-              {!loading && !error && customers.length === 0 && <div className="empty-state">Aucun client trouvé.</div>}
-            </div>
-            <div className="panel-footnote">Les données affichées sont des données de démonstration tant que WooCommerce n'est pas configuré.</div>
-          </aside>
-
-          <section className="editor-panel">
-            {!selected ? (
-              <div className="welcome-state">
-                <div className="welcome-icon"><Users size={28}/></div>
-                <h2>Sélectionnez un client</h2>
-                <p>Choisissez un client dans la liste pour préparer son étiquette de parfum.</p>
-                <button className="primary-button" onClick={() => setMobileListOpen(true)}>Afficher les clients</button>
-              </div>
-            ) : (
-              <>
-                <div className="editor-heading">
-                  <div>
-                    <div className="panel-kicker">FICHE CLIENT SÉLECTIONNÉE</div>
-                    <h2>{selected.firstName} {selected.lastName}</h2>
-                    <span className="customer-id">Référence {selected.orderNumber || selected.id}</span>
-                  </div>
-                  <button className="primary-button print-top" onClick={printLabel}><Printer size={16}/> Imprimer</button>
-                </div>
-
-                <div className="details-grid">
-                  <div className="detail-item"><Mail size={16}/><div><small>E-mail</small><strong>{selected.email || "Non renseigné"}</strong></div></div>
-                  <div className="detail-item"><Phone size={16}/><div><small>Téléphone</small><strong>{selected.phone || "Non renseigné"}</strong></div></div>
-                  <div className="detail-item detail-address"><MapPin size={16}/><div><small>Adresse</small><strong>{selected.address || "Non renseignée"}</strong></div></div>
-                  <div className="detail-item"><Package size={16}/><div><small>Commande</small><strong>{selected.orderNumber || "Non renseignée"}</strong></div></div>
-                </div>
-
-                <div className="preview-section">
-                  <div className="section-title-row">
-                    <div><div className="panel-kicker">APERÇU EN DIRECT</div><h3>Votre étiquette</h3></div>
-                    <span className="format-tag">{width} × {height} mm</span>
-                  </div>
-
-                  <div className="preview-stage">
-                    <div className="label-paper" style={{ "--label-width": `${width}mm`, "--label-height": `${height}mm` }}>
-                      <div className="label-brand">{label.brand}</div>
-                      <div className="label-rule"/>
-                      <div className="label-customer">{label.customer || "Nom du client"}</div>
-                      <div className="label-perfume">{label.perfume || "Nom du parfum"}</div>
-                      <div className="label-size">{label.size || "Contenance"}</div>
-                      <div className="label-rule bottom-rule"/>
-                      <div className="label-footer">{label.footer}</div>
-                      <div className="label-reference">{label.reference}</div>
-                    </div>
-                  </div>
-
-                  <div className="edit-fields">
-                    <div className="section-title-row"><div><div className="panel-kicker">PERSONNALISATION</div><h3>Contenu de l'étiquette</h3></div></div>
-                    <div className="field-grid">
-                      <label>Marque / enseigne<input value={label.brand} onChange={e => updateLabel("brand", e.target.value)} /></label>
-                      <label>Nom affiché<input value={label.customer} onChange={e => updateLabel("customer", e.target.value)} /></label>
-                      <label>Nom du parfum<input value={label.perfume} onChange={e => updateLabel("perfume", e.target.value)} /></label>
-                      <label>Contenance<input value={label.size} onChange={e => updateLabel("size", e.target.value)} /></label>
-                      <label>Référence<input value={label.reference} onChange={e => updateLabel("reference", e.target.value)} /></label>
-                      <label>Texte secondaire<input value={label.footer} onChange={e => updateLabel("footer", e.target.value)} /></label>
-                    </div>
-                  </div>
-                </div>
-
-                <div className="action-bar">
-                  <div className="ready-indicator"><CheckCircle2 size={16}/> Aperçu prêt à imprimer</div>
-                  <button className="primary-button" onClick={printLabel}><Printer size={17}/> Imprimer l'étiquette</button>
-                </div>
-              </>
-            )}
-          </section>
-        </div>
       </main>
-
-      <footer className="app-footer"><span>LABEL STUDIO</span><span>Version de démarrage · Connexion WooCommerce configurable</span></footer>
-
-      <div className="print-only">
-        <div className="print-label" style={{ "--print-width": `${width}mm`, "--print-height": `${height}mm` }}>
-          <div className="label-brand">{label.brand}</div>
-          <div className="label-rule"/>
-          <div className="label-customer">{label.customer}</div>
-          <div className="label-perfume">{label.perfume}</div>
-          <div className="label-size">{label.size}</div>
-          <div className="label-rule bottom-rule"/>
-          <div className="label-footer">{label.footer}</div>
-          <div className="label-reference">{label.reference}</div>
-        </div>
-      </div>
+      <footer className="app-footer"><span>STUDIO DES PARFUMS</span><span>{mode === "woocommerce" ? "Commandes WooCommerce · Lecture seule" : "Mode démonstration"}</span></footer>
     </div>
   );
 }

@@ -1,54 +1,72 @@
-const clean = (value = "") => String(value ?? "").trim();
+const RECOMMENDED_CATEGORY = "Recommandez votre parfum";
+const CREATION_METADATA_KEYS = new Set(["Nom de création :", "Numéro de création :"]);
 
-function fromOrder(order) {
-  const billing = order.billing || {};
-  const shipping = order.shipping || {};
-  const address = [
-    shipping.address_1 || billing.address_1,
-    shipping.address_2 || billing.address_2,
-    shipping.postcode || billing.postcode,
-    shipping.city || billing.city,
-    shipping.country || billing.country
-  ].filter(Boolean).join(", ");
+function clean(value = "") {
+  return String(value ?? "").trim();
+}
 
-  const firstItem = order.line_items?.[0];
+async function fetchAllPages(root, params, auth, resource) {
+  const results = [];
+  let totalPages = 1;
+
+  for (let page = 1; page <= totalPages; page += 1) {
+    const url = new URL(root);
+    url.search = new URLSearchParams({
+      ...params,
+      page: String(page)
+    }).toString();
+    const response = await fetch(url, {
+      headers: { Authorization: `Basic ${auth}` }
+    });
+
+    if (!response.ok) {
+      const body = await response.text();
+      const title = body.match(/<title[^>]*>(.*?)<\/title>/i)?.[1]?.replace(/\s+/g, " ").trim();
+      const detail = title || response.statusText || body.slice(0, 250);
+      throw new Error(`WooCommerce ${resource} error (${response.status})${detail ? `: ${detail}` : ""}`);
+    }
+
+    const batch = await response.json();
+    if (!Array.isArray(batch)) {
+      throw new Error(`WooCommerce returned an invalid ${resource} response.`);
+    }
+
+    results.push(...batch);
+    totalPages = Number(response.headers.get("x-wp-totalpages")) || 1;
+  }
+
+  return results;
+}
+
+function mapOrder(order, recommendedProductIds) {
+  const lineItems = (order.line_items || [])
+    .filter(item => recommendedProductIds.has(String(item.product_id)))
+    .map(item => ({
+      id: String(item.id),
+      name: clean(item.name),
+      quantity: Number(item.quantity) || 0,
+      meta_data: (item.meta_data || []).flatMap(meta => {
+        const key = clean(meta.key);
+        const displayKey = clean(meta.display_key);
+        const exactKey = CREATION_METADATA_KEYS.has(key) ? key : displayKey;
+        if (!CREATION_METADATA_KEYS.has(exactKey)) return [];
+        return [{
+          key: exactKey,
+          value: meta.value,
+          display_value: meta.display_value
+        }];
+      })
+    }));
+
   return {
-    id: `order-${order.id}`,
-    firstName: clean(billing.first_name),
-    lastName: clean(billing.last_name),
-    email: clean(billing.email),
-    phone: clean(billing.phone),
-    address,
-    orderNumber: String(order.number || order.id || ""),
-    perfume: clean(firstItem?.name),
-    size: "",
-    source: "woocommerce"
+    id: String(order.id),
+    number: String(order.number || order.id),
+    status: order.status,
+    line_items: lineItems
   };
 }
 
-function fromCustomer(customer) {
-  const address = [
-    customer.shipping?.address_1 || customer.billing?.address_1,
-    customer.shipping?.postcode || customer.billing?.postcode,
-    customer.shipping?.city || customer.billing?.city,
-    customer.shipping?.country || customer.billing?.country
-  ].filter(Boolean).join(", ");
-
-  return {
-    id: `customer-${customer.id}`,
-    firstName: clean(customer.first_name || customer.billing?.first_name),
-    lastName: clean(customer.last_name || customer.billing?.last_name),
-    email: clean(customer.email || customer.billing?.email),
-    phone: clean(customer.billing?.phone),
-    address,
-    orderNumber: "",
-    perfume: "",
-    size: "",
-    source: "woocommerce"
-  };
-}
-
-export async function fetchWooCommerceCustomers() {
+export async function fetchWooCommerceOrders() {
   const baseUrl = process.env.WOOCOMMERCE_URL?.replace(/\/$/, "");
   const key = process.env.WOOCOMMERCE_CONSUMER_KEY;
   const secret = process.env.WOOCOMMERCE_CONSUMER_SECRET;
@@ -56,43 +74,50 @@ export async function fetchWooCommerceCustomers() {
   if (!baseUrl || !key || !secret) return null;
 
   const auth = Buffer.from(`${key}:${secret}`).toString("base64");
-  const headers = { Authorization: `Basic ${auth}` };
   const root = `${baseUrl}/wp-json/wc/v3`;
-
-  const [ordersResponse, customersResponse] = await Promise.all([
-    fetch(`${root}/orders?per_page=100&orderby=date&order=desc`, { headers }),
-    fetch(`${root}/customers?per_page=100`, { headers })
-  ]);
-
-  if (!ordersResponse.ok) {
-    const message = await ordersResponse.text();
-    throw new Error(`WooCommerce orders error (${ordersResponse.status}): ${message.slice(0, 250)}`);
-  }
-
-  const orders = await ordersResponse.json();
-  const orderCustomers = orders.map(fromOrder).filter(c => c.email || c.firstName || c.lastName);
-
-  // Merge registered customers with order billing details; order records preserve guest customers.
-  let registered = [];
-  if (customersResponse.ok) {
-    registered = (await customersResponse.json()).map(fromCustomer);
-  }
-
-  const merged = new Map();
-  for (const customer of registered) {
-    const key = customer.email.toLowerCase() || customer.id;
-    merged.set(key, customer);
-  }
-  for (const customer of orderCustomers) {
-    const key = customer.email.toLowerCase() || customer.id;
-    const previous = merged.get(key);
-    merged.set(key, previous ? {
-      ...previous,
-      ...Object.fromEntries(Object.entries(customer).filter(([, value]) => value))
-    } : customer);
-  }
-
-  return [...merged.values()].sort((a, b) =>
-    `${a.lastName} ${a.firstName}`.localeCompare(`${b.lastName} ${b.firstName}`, "fr")
+  const categories = await fetchAllPages(
+    `${root}/products/categories`,
+    { search: RECOMMENDED_CATEGORY, per_page: "100", _fields: "id,name" },
+    auth,
+    "product categories"
   );
+  const category = categories.find(item =>
+    clean(item.name).toLocaleLowerCase("fr") === RECOMMENDED_CATEGORY.toLocaleLowerCase("fr")
+  );
+
+  if (!category) {
+    throw new Error(`WooCommerce product category not found: ${RECOMMENDED_CATEGORY}`);
+  }
+
+  const products = await fetchAllPages(
+    `${root}/products`,
+    { category: String(category.id), per_page: "100", _fields: "id" },
+    auth,
+    "recommended products"
+  );
+  const recommendedProductIds = new Set(products.map(product => String(product.id)));
+  if (recommendedProductIds.size === 0) return [];
+
+  const orders = await fetchAllPages(
+    `${root}/orders`,
+    {
+      status: "processing",
+      per_page: "100",
+      orderby: "date",
+      order: "asc",
+      _fields: "id,number,status,line_items"
+    },
+    auth,
+    "orders"
+  );
+  const seen = new Set();
+  return orders
+    .filter(order => {
+      const id = String(order.id);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    })
+    .map(order => mapOrder(order, recommendedProductIds))
+    .filter(order => order.status === "processing" && order.line_items.length > 0);
 }
